@@ -1,10 +1,44 @@
 import { CopyLine } from '@/components/copy-line.tsx';
 import { GithubMark } from '@/components/logo.tsx';
-import { githubUrl, installCommand, npmUrl } from '@/lib/shared.ts';
+import { githubUrl, installCommand, npmUrl, siteUrl } from '@/lib/shared.ts';
 import { createFileRoute, Link } from '@tanstack/react-router';
 import { ArrowDown, ArrowUpRight, Check, Terminal } from 'lucide-react';
 
-export const Route = createFileRoute('/')({ component: LandingPage });
+const softwareJsonLd = {
+	'@context': 'https://schema.org',
+	'@type': 'SoftwareApplication',
+	name: 'Agent Burn',
+	description:
+		'A native macOS app and open-source CLI for Codex, Claude, Cursor and more. Track spend, subscription limits and daily usage history.',
+	url: siteUrl,
+	applicationCategory: 'DeveloperApplication',
+	operatingSystem: 'macOS 14+',
+	processorRequirements: 'Apple Silicon or Intel',
+	downloadUrl: `${siteUrl}/download`,
+	installUrl: npmUrl,
+	screenshot: `${siteUrl}/product/dashboard.png`,
+	license: 'https://opensource.org/licenses/MIT',
+	isAccessibleForFree: true,
+	offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+	author: {
+		'@type': 'Person',
+		name: 'Melvynx',
+		url: 'https://github.com/Melvynx',
+	},
+	sameAs: [githubUrl, npmUrl],
+};
+
+export const Route = createFileRoute('/')({
+	head: () => ({
+		scripts: [
+			{
+				type: 'application/ld+json',
+				children: JSON.stringify(softwareJsonLd),
+			},
+		],
+	}),
+	component: LandingPage,
+});
 const providers = [
 	['codex', 'Codex'],
 	['claude', 'Claude'],
