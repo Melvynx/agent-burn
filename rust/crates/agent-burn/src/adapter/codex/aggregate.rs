@@ -120,10 +120,7 @@ fn aggregate_files_parallel(
     kind: AgentReportKind,
     seen: &CodexDedupeShards,
 ) -> Result<BTreeMap<String, CodexGroup>> {
-    let worker_count = thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(files.len());
+    let worker_count = super::super::scan_cache::worker_count(files.len());
     if worker_count <= 1 {
         return aggregate_files(sessions_dir, files, shared, kind, seen);
     }

@@ -1,25 +1,23 @@
 use std::{
     collections::BTreeMap,
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
 };
 
 use jiff::tz::TimeZone as JiffTimeZone;
-use memchr::memmem;
 use serde::Deserialize;
 
 use crate::{
     ModelBreakdown, PricingMap, Result, Speed, TimestampMs, TokenCounts, TokenUsageRaw,
     UsageSummary, calculate_cost_for_usage,
     cli::{CostMode, SharedArgs},
-    fast::{FxHashMap, SmallIndexVec, byte_lines, suffix_string},
+    fast::{FxHashMap, SmallIndexVec, suffix_string},
     format_date_tz, log_level, missing_pricing_model_for_usage, parse_ts_timestamp, parse_tz,
 };
 
 use super::{
-    chunk_file_indexes_by_size, has_unsupported_null_field, is_semver_prefix,
+    chunk_file_indexes_by_size, is_semver_prefix,
     paths::{claude_paths, extract_project, usage_files},
     usage_dedupe_hash,
 };
@@ -123,7 +121,7 @@ struct DailyLoadedEntry {
     is_sidechain: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DailyUsageEntry {
     timestamp: String,
@@ -181,7 +179,7 @@ struct DailyAgentProgressMessage {
     is_sidechain: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, serde::Serialize)]
 struct DailyUsageMessage {
     usage: TokenUsageRaw,
     model: Option<String>,
@@ -194,10 +192,7 @@ fn read_daily_usage_files_parallel(
     mode: CostMode,
     pricing: Option<&PricingMap>,
 ) -> Vec<DailyLoadedFile> {
-    let worker_count = thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(files.len());
+    let worker_count = super::super::scan_cache::worker_count(files.len());
     if worker_count <= 1 {
         return files
             .iter()
@@ -248,22 +243,14 @@ fn read_daily_usage_file(
         timestamp: None,
         entries: Vec::new(),
     };
-    let Ok(content) = fs::read(path) else {
+    let Some(rows) = super::read_usage_rows(path, "daily", |line| {
+        serde_json::from_slice::<DailyUsageLine>(line)
+            .ok()
+            .map(DailyUsageLine::into_entry)
+    }) else {
         return loaded_file;
     };
-
-    let usage_marker = memmem::Finder::new(br#""usage":{"#);
-    for line in byte_lines(&content) {
-        if usage_marker.find(line).is_none() {
-            continue;
-        }
-        if has_unsupported_null_field(line) {
-            continue;
-        }
-        let Ok(data) = serde_json::from_slice::<DailyUsageLine>(line) else {
-            continue;
-        };
-        let data = data.into_entry();
+    for data in rows {
         let Some(timestamp) = parse_ts_timestamp(&data.timestamp) else {
             continue;
         };

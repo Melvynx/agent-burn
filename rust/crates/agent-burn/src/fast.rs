@@ -1,41 +1,22 @@
-use memchr::memchr;
 use smallvec::SmallVec;
+use std::io::{self, BufRead};
 
 pub(crate) type FxHashMap<K, V> = rustc_hash::FxHashMap<K, V>;
 pub(crate) type FxHashSet<T> = rustc_hash::FxHashSet<T>;
 pub(crate) type SmallIndexVec = SmallVec<[usize; 1]>;
 
-pub(crate) struct ByteLines<'a> {
-    bytes: &'a [u8],
-}
-
-impl<'a> ByteLines<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes }
-    }
-}
-
-impl<'a> Iterator for ByteLines<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.bytes.is_empty() {
-            return None;
+pub(crate) fn byte_lines(
+    mut reader: impl BufRead,
+    mut visit: impl FnMut(&[u8]) -> Option<()>,
+) -> io::Result<()> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
         }
-        if let Some(newline) = memchr(b'\n', self.bytes) {
-            let (line, rest) = self.bytes.split_at(newline);
-            self.bytes = &rest[1..];
-            Some(line)
-        } else {
-            let line = self.bytes;
-            self.bytes = &[];
-            Some(line)
-        }
+        visit(line.strip_suffix(b"\n").unwrap_or(&line)).ok_or(io::ErrorKind::InvalidData)?;
     }
-}
-
-pub(crate) fn byte_lines(bytes: &[u8]) -> ByteLines<'_> {
-    ByteLines::new(bytes)
 }
 
 pub(crate) fn suffix_string(value: &str, suffix: &str) -> String {
@@ -51,7 +32,12 @@ mod tests {
 
     #[test]
     fn byte_lines_returns_newline_delimited_slices() {
-        let lines = byte_lines(b"one\ntwo\nthree").collect::<Vec<_>>();
+        let mut lines = Vec::new();
+        byte_lines(&b"one\ntwo\nthree"[..], |line| {
+            lines.push(line.to_vec());
+            Some(())
+        })
+        .unwrap();
 
         assert_eq!(
             lines,

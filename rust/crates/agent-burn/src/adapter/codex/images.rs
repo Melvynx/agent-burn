@@ -20,15 +20,23 @@ pub(crate) fn image_generation_count_since(window_start: TimestampMs) -> usize {
             if !file_in_window(&file, &start_date) {
                 continue;
             }
-            let Ok(contents) = fs::read_to_string(&file) else {
-                continue;
-            };
-            for line in contents.lines() {
-                if line.contains("image_generation_call")
-                    && let Some(id) = extract_image_id(line)
-                {
-                    seen.insert(id);
-                }
+            if let Some(ids) = super::super::scan_cache::scan(&file, "images", || {
+                let reader =
+                    std::io::BufReader::with_capacity(128 * 1024, fs::File::open(&file).ok()?);
+                let mut ids = Vec::new();
+                crate::fast::byte_lines(reader, |bytes| {
+                    let line = std::str::from_utf8(bytes).ok()?;
+                    if line.contains("image_generation_call")
+                        && let Some(id) = extract_image_id(line)
+                    {
+                        ids.push(id);
+                    }
+                    Some(())
+                })
+                .ok()?;
+                Some(ids)
+            }) {
+                seen.extend(ids);
             }
         }
     }

@@ -138,12 +138,39 @@ pub(super) fn visit_codex_session_file(
     path: &Path,
     mut visit: impl FnMut(CodexTokenUsageEvent) -> Result<()>,
 ) -> Result<()> {
+    use super::super::scan_cache;
+    if !scan_cache::enabled() {
+        return scan_codex_session_file(sessions_dir, path, visit).map(|_| ());
+    }
+    let kind = format!("codex:{}", codex_session_id(sessions_dir, path));
+    let Some(events) = scan_cache::scan(path, &kind, || {
+        let mut events = Vec::new();
+        let complete = scan_codex_session_file(sessions_dir, path, |event| {
+            events.push(event);
+            Ok(())
+        })
+        .ok()?;
+        complete.then_some(events)
+    }) else {
+        return Ok(());
+    };
+    for event in events {
+        visit(event)?;
+    }
+    Ok(())
+}
+
+fn scan_codex_session_file(
+    sessions_dir: &Path,
+    path: &Path,
+    mut visit: impl FnMut(CodexTokenUsageEvent) -> Result<()>,
+) -> Result<bool> {
     let is_subagent = is_codex_subagent_session(path);
     let replay_second = is_subagent
         .then(|| detect_subagent_replay_second(path))
         .flatten();
     let Ok(file) = fs::File::open(path) else {
-        return Ok(());
+        return Ok(false);
     };
     let mut reader = BufReader::with_capacity(128 * 1024, file);
     let mut line = Vec::new();
@@ -157,7 +184,7 @@ pub(super) fn visit_codex_session_file(
     loop {
         line.clear();
         let Ok(bytes_read) = reader.read_until(b'\n', &mut line) else {
-            return Ok(());
+            return Ok(false);
         };
         if bytes_read == 0 {
             break;
@@ -232,7 +259,7 @@ pub(super) fn visit_codex_session_file(
         }
     }
 
-    Ok(())
+    Ok(true)
 }
 
 fn visit_codex_session_entry(

@@ -74,10 +74,7 @@ fn read_codex_session_files_parallel(
     sessions_dir: &Path,
     files: &[PathBuf],
 ) -> Vec<CodexTokenUsageEvent> {
-    let worker_count = thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(files.len());
+    let worker_count = super::super::scan_cache::worker_count(files.len());
     if worker_count <= 1 {
         return files
             .iter()

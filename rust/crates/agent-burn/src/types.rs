@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::TimestampMs;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UsageEntry {
     pub(crate) session_id: Option<String>,
@@ -18,14 +18,14 @@ pub(crate) struct UsageEntry {
     pub(crate) is_sidechain: Option<bool>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct UsageMessage {
     pub(crate) usage: TokenUsageRaw,
     pub(crate) model: Option<String>,
     pub(crate) id: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 pub(crate) struct TokenUsageRaw {
     pub(crate) input_tokens: u64,
     pub(crate) output_tokens: u64,
@@ -48,7 +48,7 @@ impl TokenUsageRaw {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
 pub(crate) struct CacheCreationRaw {
     #[serde(default)]
     pub(crate) ephemeral_5m_input_tokens: u64,
@@ -56,7 +56,7 @@ pub(crate) struct CacheCreationRaw {
     pub(crate) ephemeral_1h_input_tokens: u64,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Speed {
     Standard,
@@ -137,7 +137,7 @@ pub(crate) struct CodexRawUsage {
     pub(crate) total_tokens: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct CodexTokenUsageEvent {
     pub(crate) session_id: String,
     pub(crate) timestamp: String,

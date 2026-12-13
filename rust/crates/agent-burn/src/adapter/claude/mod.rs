@@ -178,10 +178,7 @@ fn read_usage_files_parallel(
     mode: CostMode,
     pricing: Option<&PricingMap>,
 ) -> Vec<LoadedFile> {
-    let worker_count = thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(files.len());
+    let worker_count = super::scan_cache::worker_count(files.len());
     if worker_count <= 1 {
         return files
             .iter()
@@ -338,6 +335,29 @@ fn push_deduped_index(
     }
 }
 
+fn read_usage_rows<T: serde::Serialize + serde::de::DeserializeOwned>(
+    path: &Path,
+    kind: &str,
+    parse: impl Fn(&[u8]) -> Option<T>,
+) -> Option<Vec<T>> {
+    super::scan_cache::scan(path, kind, || {
+        let reader = std::io::BufReader::with_capacity(128 * 1024, fs::File::open(path).ok()?);
+        let marker = memmem::Finder::new(br#""usage":{"#);
+        let mut rows = Vec::new();
+        byte_lines(reader, |line| {
+            if marker.find(line).is_some()
+                && !has_unsupported_null_field(line)
+                && let Some(row) = parse(line)
+            {
+                rows.push(row)
+            }
+            Some(())
+        })
+        .ok()?;
+        Some(rows)
+    })
+}
+
 fn read_usage_file(
     path: &Path,
     tz: Option<&JiffTimeZone>,
@@ -352,21 +372,15 @@ fn read_usage_file(
         timestamp: None,
         entries: Vec::new(),
     };
-    let Ok(content) = fs::read(path) else {
+    let Some(rows) = read_usage_rows(path, "claude", |line| {
+        let data: UsageEntry = serde_json::from_slice(line).ok()?;
+        let reset = usage_limit_reset_time_from_line_bytes(line, data.is_api_error_message)
+            .map(TimestampMs::as_millis);
+        Some((data, reset))
+    }) else {
         return loaded_file;
     };
-
-    let usage_marker = memmem::Finder::new(br#""usage":{"#);
-    for line in byte_lines(&content) {
-        if usage_marker.find(line).is_none() {
-            continue;
-        }
-        if has_unsupported_null_field(line) {
-            continue;
-        }
-        let Ok(data) = serde_json::from_slice::<UsageEntry>(line) else {
-            continue;
-        };
+    for (data, reset) in rows {
         let Some(timestamp) = parse_ts_timestamp(&data.timestamp) else {
             continue;
         };
@@ -383,8 +397,7 @@ fn read_usage_file(
             mode,
             pricing,
         );
-        let usage_limit_reset_time =
-            usage_limit_reset_time_from_line_bytes(line, data.is_api_error_message);
+        let usage_limit_reset_time = reset.map(TimestampMs::from_millis);
         let model = data.message.model.as_ref().and_then(|model| {
             if model == "<synthetic>" {
                 None

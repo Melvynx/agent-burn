@@ -59,6 +59,7 @@ impl Pricing {
 #[derive(Debug, Default)]
 pub(crate) struct PricingMap {
     entries: FxHashMap<String, Pricing>,
+    fuzzy: Mutex<FxHashMap<String, Option<Pricing>>>,
     context_limits: FxHashMap<String, u64>,
     enable_models_dev_fallback: bool,
     enable_embedded_models_dev_fallback: bool,
@@ -254,6 +255,7 @@ impl PricingMap {
         json: &str,
         fast_multiplier_overrides: &FastMultiplierOverrides,
     ) -> usize {
+        self.fuzzy.get_mut().unwrap().clear();
         let Ok(raw) = serde_json::from_str::<FxHashMap<String, serde_json::Value>>(json) else {
             return 0;
         };
@@ -313,6 +315,7 @@ impl PricingMap {
     }
 
     fn load_models_dev_models(&mut self, models: FxHashMap<String, ModelsDevModel>) -> usize {
+        self.fuzzy.get_mut().unwrap().clear();
         let mut loaded_count = 0;
         for (model_key, model) in models {
             let model_id = model.id.unwrap_or(model_key);
@@ -386,8 +389,13 @@ impl PricingMap {
 
     fn find_entry(&self, model: &str) -> Option<Pricing> {
         self.entries.get(model).copied().or_else(|| {
+            // Cache hits and misses per table so network fallback can still retry.
+            if let Some(price) = self.fuzzy.lock().unwrap().get(model).copied() {
+                return price;
+            }
             let normalized_model = normalized_pricing_key(model);
-            self.entries
+            let result = self
+                .entries
                 .iter()
                 .filter(|(candidate, _)| {
                     pricing_key_matches(candidate, model, normalized_model.as_ref())
@@ -395,7 +403,12 @@ impl PricingMap {
                 .max_by(|(left, _), (right, _)| {
                     left.len().cmp(&right.len()).then_with(|| right.cmp(left))
                 })
-                .map(|(_, pricing)| *pricing)
+                .map(|(_, pricing)| *pricing);
+            let mut cache = self.fuzzy.lock().unwrap();
+            if cache.len() < 4096 {
+                cache.insert(model.to_owned(), result);
+            }
+            result
         })
     }
 
@@ -446,6 +459,7 @@ impl PricingMap {
     }
 
     fn apply_override(&mut self, model: &str, override_value: &PricingOverride) {
+        self.fuzzy.get_mut().unwrap().clear();
         let base = self
             .entries
             .get(model)
@@ -544,6 +558,7 @@ impl PricingMap {
     }
 
     fn put_builtin_pricing(&mut self, fast_multiplier_overrides: &FastMultiplierOverrides) {
+        self.fuzzy.get_mut().unwrap().clear();
         self.entries.insert(
             "claude-opus-4-5".to_string(),
             Pricing {
@@ -1236,6 +1251,16 @@ mod tests {
     };
     use agent_burn_test_support::fs_fixture;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn caches_fuzzy_misses_only_until_pricing_changes() {
+        let mut pricing = PricingMap::default();
+        assert!(pricing.find("provider/example").is_none());
+        assert_eq!(pricing.fuzzy.lock().unwrap().len(), 1);
+        pricing
+            .load_json(r#"{"example":{"input_cost_per_token":0.1,"output_cost_per_token":0.2}}"#);
+        assert_eq!(pricing.find("provider/example").unwrap().input, 0.1);
+    }
 
     #[test]
     fn loads_embedded_claude_pricing() {
