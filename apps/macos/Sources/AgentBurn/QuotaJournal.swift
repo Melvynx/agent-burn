@@ -1,7 +1,7 @@
 import Foundation
 
 /// Append-only CSV mirror of every accepted quota reading. The JSON archive is
-/// rewritten on each collection; this journal only ever grows, so a crash,
+/// updated at checkpoints; this journal only ever grows, so a crash,
 /// a bad write, or a lost archive can always be rebuilt from it.
 struct QuotaJournal {
   static let fileName = "quota-readings.csv"

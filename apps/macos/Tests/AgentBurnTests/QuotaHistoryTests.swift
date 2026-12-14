@@ -233,3 +233,94 @@ private func reading(
   await store.refreshQuotasIfNeeded(backgroundAvailable: true)
   #expect(store.remainingPercent == 40)
 }
+
+@Test func incrementalQuotaWritesKeepArchiveAndRefreshCachedReaders() throws {
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let file = QuotaHistoryFile(directory: directory)
+  let start = Date(timeIntervalSince1970: 1_800_000_000)
+  var history = QuotaHistory()
+  for i in 0..<4096 {
+    history.record(reading(10, date: start.addingTimeInterval(Double(i))), source: "test")
+  }
+  try file.save(history)
+  let original = try Data(contentsOf: file.url)
+  let reader = QuotaArchiveReader(file: file)
+  #expect(try reader.load()?.readings["test"]?["codex"]?.count == 4096)
+  for i in 4096...4098 {
+    try file.append([reading(11, date: start.addingTimeInterval(Double(i)))], source: "test")
+    #expect(try reader.load()?.readings["test"]?["codex"]?.count == i + 1)
+  }
+  #expect(try Data(contentsOf: file.url) == original)
+  #expect(try file.load()?.readings["test"]?["codex"]?.count == 4099)
+  try file.save(try #require(try file.load()))
+  #expect(try reader.load()?.readings["test"]?["codex"]?.count == 4099)
+}
+
+@Test func corruptPendingQuotaBatchRecoversFromJournal() throws {
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let file = QuotaHistoryFile(directory: directory)
+  let start = Date(timeIntervalSince1970: 1_800_000_000)
+  let reader = QuotaArchiveReader(file: file)
+  try file.append([reading(10, date: start)], source: "test")
+  _ = try reader.load()
+  try file.append([reading(11, date: start.addingTimeInterval(60))], source: "test")
+  try Data("broken".utf8).write(to: directory.appendingPathComponent("quota-pending.json"))
+  try file.append([reading(12, date: start.addingTimeInterval(120))], source: "test")
+  #expect(
+    try reader.load()?.samples(agent: "codex", source: "test").map(\.remaining) == [90, 89, 88])
+}
+
+@Test func chartProjectionPreservesResetAndReplayFiltering() {
+  let start = Date(timeIntervalSince1970: 1_800_000_000)
+  var history = QuotaHistory()
+  for (i, percent) in [10.0, 90, 20, 21, 1, 5].enumerated() {
+    history.record(
+      reading(
+        percent, elapsed: i < 4 ? 90 : 2,
+        date: start.addingTimeInterval(Double(i) * 60)), source: "test")
+  }
+  let series = history.chartSeries(agent: "codex", source: "test")
+  #expect(series.samples.map(\.remaining) == [90, 80, 79, 99])
+  #expect(series.resets.map(\.scheduled) == [true])
+}
+
+@Test func quotaCheckpointKeepsAllRowsAndConcurrentUpdates() async throws {
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let file = QuotaHistoryFile(directory: directory)
+  let start = Date(timeIntervalSince1970: 1_800_000_000)
+  try file.append([reading(date: start)], source: "test")
+  let rows = (1...2048).map { reading(date: start.addingTimeInterval(Double($0))) }
+  try file.append(rows, source: "test")
+  try await withThrowingTaskGroup(of: Void.self) { group in
+    for i in 0..<6 {
+      group.addTask { try file.append([reading(date: start)], source: "source-\(i)") }
+    }
+    try await group.waitForAll()
+  }
+  let result = try #require(try file.load())
+  #expect(result.readings.count == 7)
+  #expect(result.readings["test"]?["codex"]?.count == 2049)
+}
+
+@Test func quotaCheckpointCachePreservesPrecisionAndRejectsCorruption() throws {
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let file = QuotaHistoryFile(directory: directory)
+  var base = QuotaHistory()
+  let sample = reading(44.12345, date: Date(timeIntervalSince1970: 1_800_000_000.123))
+  base.record(sample, source: "test")
+  base.fail(agent: "claude", source: "test", message: "unavailable")
+  try file.save(base)
+  let cache = file.checkpointCache
+  #expect(FileManager.default.fileExists(atPath: cache.path))
+  let cached = try #require(try file.load())
+  #expect(cached.latest(agent: "codex", source: "test")?.observedAt == sample.observedAt)
+  #expect(cached.failures == base.failures)
+  try Data("bad".utf8).write(to: cache)
+  #expect(try file.load()?.latest(agent: "codex", source: "test")?.window.usedPercent == 44.12345)
+  try JSONEncoder().encode(QuotaHistory()).write(to: file.url, options: .atomic)
+  #expect(try file.load()?.readings.isEmpty == true)
+}

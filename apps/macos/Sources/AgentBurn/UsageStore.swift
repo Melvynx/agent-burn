@@ -64,9 +64,13 @@ final class UsageStore {
   }
   var cursorQuotaChartRange = QuotaChartRange.rtd
   private var history: [String: [QuotaSample]] = [:]
-  private var quotaHistory = QuotaHistory()
+  @ObservationIgnored private var chartCache: [String: QuotaHistory.ChartSeries] = [:]
+  private var quotaHistory = QuotaHistory() {
+    didSet { chartCache.removeAll() }
+  }
   private var quotaSourceKey: String { customPath + "|" + codexHomes }
-  private var quotaFileDate: Date?
+  private var quotaFileDate: QuotaHistoryFile.Revision?
+  private let quotaReader: QuotaArchiveReader
   private var configuredQuotaSource: String?
   private var collectedQuotaSource: String?
   private var quotaCollectionDate: Date?
@@ -119,6 +123,8 @@ final class UsageStore {
       .appendingPathComponent("Library/Application Support/Agent Burn"))
       .appendingPathComponent("quota-history.json")
     cacheURL = historyURL.deletingLastPathComponent().appendingPathComponent("report-cache.json")
+    quotaReader = QuotaArchiveReader(
+      file: QuotaHistoryFile(directory: historyURL.deletingLastPathComponent()))
     defaults.set(codexHomes, forKey: "codexHomes")
     if let data = try? Data(contentsOf: historyURL),
       let decoded = try? JSONDecoder().decode([String: [QuotaSample]].self, from: data)
@@ -157,18 +163,18 @@ final class UsageStore {
       errors["archive"] =
         "Metrics history could not be read or saved. Existing files have been preserved."
     }
-    reloadQuotas()
+    if storageDirectory != nil { reloadQuotas() }
     publishSummary()
   }
 
   /// Same as `reloadQuotas`, but decodes the multi-megabyte archive off the main
   /// thread so the window never stops responding while the collector writes it.
   func reloadQuotasInBackground() async {
-    let file = QuotaHistoryFile(directory: cacheURL.deletingLastPathComponent())
-    let date = try? file.url.resourceValues(forKeys: [.contentModificationDateKey])
-      .contentModificationDate
-    if let date, date == quotaFileDate { return }
-    let loaded = await Task.detached(priority: .utility) { Result { try file.load() } }.value
+    let reader = quotaReader
+    let date = reader.file.revision
+    if date == quotaFileDate { return }
+    let loaded = await Task.detached(priority: .utility) { Result { try reader.load() } }.value
+    guard date == reader.file.revision else { return }
     switch loaded {
     case .success(let saved):
       if let saved { quotaHistory = saved }
@@ -182,11 +188,10 @@ final class UsageStore {
 
   func reloadQuotas() {
     do {
-      let file = QuotaHistoryFile(directory: cacheURL.deletingLastPathComponent())
-      let date = try? file.url.resourceValues(forKeys: [.contentModificationDateKey])
-        .contentModificationDate
-      if let date, date == quotaFileDate { return }
-      if let saved = try file.load() {
+      let reader = quotaReader
+      let date = reader.file.revision
+      if date == quotaFileDate { return }
+      if let saved = try reader.load() {
         quotaHistory = saved
       }
       quotaFileDate = date
@@ -420,7 +425,8 @@ final class UsageStore {
       cache?.summaries[query.cacheKey] = CachedReport(report: report, date: .now)
       saveCache()
       rememberClaudeAccount(report.claudeAccount)
-      recordAccountQuotas(report)
+      await recordAccountQuotas(report)
+      guard source == sourceKey else { return }
       archive.ingest(report, policy: metricsIngestPolicy(for: query.cacheKey))
       if archiveWritable {
         do {
@@ -513,7 +519,7 @@ final class UsageStore {
       })
   }
 
-  private func recordAccountQuotas(_ report: SummaryReport) {
+  private func recordAccountQuotas(_ report: SummaryReport) async {
     let readings = [
       report.cursorAccount.flatMap { cursorQuotaReading($0) },
       report.claudeAccount.flatMap { claudeSessionReading($0) },
@@ -521,9 +527,12 @@ final class UsageStore {
     ].compactMap { $0 }
     guard !readings.isEmpty else { return }
     do {
-      quotaHistory = try QuotaHistoryFile(directory: cacheURL.deletingLastPathComponent())
-        .commit(readings, source: quotaSourceKey)
-      errors["quotaHistory"] = nil
+      let file = quotaReader.file
+      let source = quotaSourceKey
+      try await Task.detached(priority: .utility) {
+        try file.append(readings, source: source)
+      }.value
+      await reloadQuotasInBackground()
     } catch {
       errors["quotaHistory"] =
         "Quota history could not be saved. Existing readings are preserved."
@@ -544,9 +553,18 @@ final class UsageStore {
     }
   }
 
+  private func chartSeries(for agent: String) -> QuotaHistory.ChartSeries {
+    let history = quotaHistory
+    let key = quotaSourceKey + "|" + agent
+    if let cached = chartCache[key] { return cached }
+    let result = history.chartSeries(agent: agent, source: quotaSourceKey)
+    chartCache[key] = result
+    return result
+  }
+
   func archivedSamples(for agent: String) -> [QuotaSample] {
     quotaHistory.latest(agent: agent, source: quotaSourceKey) == nil
-      ? history[agent] ?? [] : quotaHistory.samples(agent: agent, source: quotaSourceKey)
+      ? history[agent] ?? [] : chartSeries(for: agent).samples
   }
 
   func chartRange(for agent: String) -> QuotaChartRange {
@@ -561,7 +579,7 @@ final class UsageStore {
   }
 
   func resets(for agent: String) -> [QuotaReset] {
-    quotaHistory.resets(agent: agent, source: quotaSourceKey)
+    chartSeries(for: agent).resets
   }
 
   var resetStartDate: Date? {

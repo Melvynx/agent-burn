@@ -121,8 +121,8 @@ enum QuotaCollector {
         if error != nil || readings.isEmpty { failures.updateValue(error, forKey: agent) }
       }
     }
-    // One merge per run: each commit decodes and re-encodes the whole archive.
+    // Collect all providers before taking the short quota write lock.
     // Every provider is bounded by its CLI timeout, so waiting for all of them is safe.
-    try file.commit(collected, source: config.source, failures: failures, strict: true)
+    try file.append(collected, source: config.source, failures: failures)
   }
 }
