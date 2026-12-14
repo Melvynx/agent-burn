@@ -324,3 +324,31 @@ private func reading(
   try JSONEncoder().encode(QuotaHistory()).write(to: file.url, options: .atomic)
   #expect(try file.load()?.readings.isEmpty == true)
 }
+
+@Test @MainActor func healthyBackgroundQuotasDoNotSpawnExtraProbes() async throws {
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let suite = "quota-idle-\(UUID().uuidString)"
+  let defaults = try #require(UserDefaults(suiteName: suite))
+  defer {
+    defaults.removePersistentDomain(forName: suite)
+    try? FileManager.default.removeItem(at: directory)
+  }
+  let now = Date()
+  let source = "/no-cli|test"
+  defaults.set("/no-cli", forKey: "cliPath")
+  defaults.set("test", forKey: "codexHomes")
+  var history = QuotaHistory()
+  for agent in ["codex", "claude"] {
+    history.record(reading(10, elapsed: 20, date: now, agent: agent), source: source)
+  }
+  try QuotaHistoryFile(directory: directory).save(history)
+  let store = UsageStore(defaults: defaults, storageDirectory: directory)
+  let initial = store.quotaCheckDate
+  await store.refreshQuotasIfNeeded(backgroundAvailable: true, now: now.addingTimeInterval(5))
+  #expect(store.quotaCheckDate == initial)
+  #expect(store.quotaError(for: "codex") == nil)
+  await store.refreshQuotasIfNeeded(backgroundAvailable: true, now: now.addingTimeInterval(64))
+  #expect(store.quotaError(for: "codex") == nil)
+  await store.refreshQuotasIfNeeded(backgroundAvailable: true, now: now.addingTimeInterval(80))
+  #expect(store.quotaError(for: "codex") != nil)
+}

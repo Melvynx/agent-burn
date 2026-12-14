@@ -187,3 +187,32 @@ import Testing
   try await eventually { !fixture.calls().isEmpty && !store.isLoading }
   #expect(store.remainingPercent == 80)
 }
+
+@Test @MainActor func relaunchReusesFreshReportsOnlyUntilOldestExpires() throws {
+  let fixture = try PeriodFixture()
+  defer { fixture.cleanUp() }
+  let now = Calendar.current.startOfDay(for: .now).addingTimeInterval(3600)
+  let summary = try JSONDecoder().decode(
+    SummaryReport.self,
+    from: Data(#"{"totals":{"totalCost":0,"totalTokens":0},"agents":[],"models":[]}"#.utf8))
+  let harness = try JSONDecoder().decode(
+    HarnessReport.self,
+    from: Data(
+      #"{"agent":"codex","liveLimits":false,"apiEquivalentPerMonth":0,"daily":[],"topModels":[]}"#
+        .utf8))
+  let source = fixture.folder.appendingPathComponent("fixture").path + "|/fixture|true"
+  var cache = ReportCache(
+    source: source, summaries: ["all": CachedReport(report: summary, date: now)],
+    harnesses: ["codex": CachedReport(report: harness, date: now.addingTimeInterval(-100))])
+  func delay(_ date: Date) throws -> TimeInterval {
+    try JSONEncoder().encode(cache).write(
+      to: fixture.folder.appendingPathComponent("report-cache.json"))
+    return UsageStore(defaults: fixture.defaults, storageDirectory: fixture.folder).reportDelay(
+      at: date)
+  }
+  #expect(try delay(now) == 0)
+  cache.harnesses["claude"] = CachedReport(report: harness, date: now.addingTimeInterval(-200))
+  #expect(try delay(now) == 700)
+  #expect(try delay(now.addingTimeInterval(750)) == 0)
+  #expect(try delay(now.addingTimeInterval(-300)) == 0)
+}

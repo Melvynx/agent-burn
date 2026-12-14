@@ -403,18 +403,38 @@ func quotaChartWindow(
   return start...max(start.addingTimeInterval(1), end)
 }
 
+/// Archive series are chronological. Slice by date without scanning the entire
+/// history or sorting the same series again for the chart and its summary.
 func quotaChartSamples(
-  _ samples: [QuotaSample], range: QuotaChartRange, forecast: Forecast, now: Date
+  _ samples: [QuotaSample], range: QuotaChartRange, forecast: Forecast, now: Date,
+  ordered: Bool = false
 ) -> [QuotaSample] {
   let window = quotaChartWindow(range: range, forecast: forecast, now: now)
-  let inWindow = samples.filter { $0.date >= window.lowerBound && $0.date <= window.upperBound }
-    .sorted { $0.date < $1.date }
-  if range == .rte || range == .rtd {
-    return quotaChartSamplesFromLimit(
-      cycleSamples(inWindow, since: window.lowerBound.addingTimeInterval(-60)),
-      forecast: forecast)
+  let rows = ordered ? samples : samples.sorted { $0.date < $1.date }
+  func boundary(_ before: (Date) -> Bool) -> Int {
+    var low = 0
+    var high = rows.count
+    while low < high {
+      let mid = low + (high - low) / 2
+      if before(rows[mid].date) { low = mid + 1 } else { high = mid }
+    }
+    return low
   }
-  return inWindow
+  var start = boundary { $0 < window.lowerBound }
+  let end = boundary { $0 <= window.upperBound }
+  if range == .rte || range == .rtd {
+    // Only the last cycle is visible. Walk back to the most recent reset.
+    var i = end - 1
+    while i > start {
+      if rows[i].remaining > rows[i - 1].remaining + 1 {
+        start = i
+        break
+      }
+      i -= 1
+    }
+    return quotaChartSamplesFromLimit(Array(rows[start..<end]), forecast: forecast)
+  }
+  return Array(rows[start..<end])
 }
 
 func quotaChartSamplesFromLimit(_ samples: [QuotaSample], forecast: Forecast) -> [QuotaSample] {

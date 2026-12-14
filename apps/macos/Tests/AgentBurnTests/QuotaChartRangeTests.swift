@@ -458,3 +458,12 @@ private func utcDate(year: Int = 2027, month: Int = 1, day: Int, hour: Int = 0) 
   #expect(reloaded.quotaChartRange == .month)
   #expect(reloaded.cursorQuotaChartRange == .rtd)
 }
+
+@Test func orderedChartLookupMatchesFullHistoryAcrossRanges() {
+  let rows = (-5000...0).map { sample(Double($0) * 900, remaining: Double(-$0 % 100)) }
+  for range in QuotaChartRange.allCases {
+    let ordered = quotaChartSamples(rows, range: range, forecast: forecast, now: now, ordered: true)
+    #expect(
+      ordered == quotaChartSamples(rows.reversed(), range: range, forecast: forecast, now: now))
+  }
+}

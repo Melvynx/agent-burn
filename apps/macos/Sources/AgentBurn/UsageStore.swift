@@ -156,7 +156,6 @@ final class UsageStore {
       }
       if !archive.agents.isEmpty {
         try MetricsArchiveFile(url: archiveURL).save(archive)
-        summary = archive.report(period: period, live: summary, resetStart: resetStartDate)
       }
     } catch {
       archiveWritable = false
@@ -232,42 +231,60 @@ final class UsageStore {
 
   private func watchQuotas() async {
     while !Task.isCancelled {
-      quotaCheckDate = .now
       configureQuotaCollector()
-      await reloadQuotasInBackground()
       let backgroundEnabled = defaults.object(forKey: "backgroundQuotas") as? Bool != false
       let status = QuotaService.service.status
-      if status == .enabled {
-        errors["quotaService"] = nil
-      } else if backgroundEnabled {
-        errors["quotaService"] =
+      let serviceError: String?
+      if status != .enabled && backgroundEnabled {
+        serviceError =
           status == .requiresApproval
           ? "Allow Agent Burn background activity in System Settings. Quotas are collected while this app is open."
           : "Background collection is unavailable. Enable it in Settings to continue collecting after quitting."
       } else {
-        errors["quotaService"] = nil
+        serviceError = nil
       }
+      if errors["quotaService"] != serviceError { errors["quotaService"] = serviceError }
       await refreshQuotasIfNeeded(backgroundAvailable: status == .enabled)
       try? await Task.sleep(for: .seconds(5))
     }
   }
 
   func refreshQuotasIfNeeded(backgroundAvailable: Bool, now: Date = .now) async {
+    let previous = quotaFileDate
     await reloadQuotasInBackground()
-    let sourceChanged = collectedQuotaSource != quotaSourceKey
-    let retryDue = now.timeIntervalSince(quotaCollectionDate ?? .distantPast) >= 60
-    // Registration is not evidence of successful collection: launchd can stay
-    // enabled after a spawn failure. Recover before readings become stale.
+    let changed = quotaFileDate != previous
+    let sourceChanged = collectedQuotaSource != nil && collectedQuotaSource != quotaSourceKey
     var agents = ["codex", "claude"]
     if cursorHasPromotionalCredits(summary?.cursorAccount) { agents.append("cursor") }
+
+    // Poll for new readings without invalidating the dashboard every five seconds.
+    // Keep the live/stale boundary exact even when the collector is offline.
+    let elapsed = now.timeIntervalSince(quotaCheckDate)
+    if changed || sourceChanged || elapsed >= 60 || elapsed < 0
+      || quotaIsStale(at: now) != quotaIsStale(at: quotaCheckDate)
+      || (agents + [claudeSessionQuotaAgent]).contains(where: { agent in
+        guard let meter = forecast(for: agent) else { return false }
+        return meter.isFresh(at: now) != meter.isFresh(at: quotaCheckDate)
+      })
+    {
+      quotaCheckDate = now
+    }
+
+    // A normal launchd run can finish a few seconds after the minute mark.
+    // Allow 15s for it, leaving another 15s before readings become stale.
+    let retryDue = now.timeIntervalSince(quotaCollectionDate ?? .distantPast) >= 60
+    guard sourceChanged || retryDue else { return }
     let overdue = agents.contains { agent in
       guard let reading = quotaHistory.latest(agent: agent, source: quotaSourceKey) else {
         return true
       }
-      return now.timeIntervalSince(reading.date) >= 60 || quotaError(for: agent) != nil
+      let age = now.timeIntervalSince(reading.date)
+      return age >= 75 || age < -5 || quotaError(for: agent) != nil
     }
-    if sourceChanged || (retryDue && (!backgroundAvailable || overdue)) {
+    if sourceChanged || !backgroundAvailable || overdue {
       await collectQuotasNow()
+    } else {
+      collectedQuotaSource = quotaSourceKey
     }
   }
 
@@ -302,11 +319,33 @@ final class UsageStore {
     } while force
   }
 
+  /// Reopening the app must not restart the full refresh interval or rescan
+  /// fresh reports. A missing, future-dated or previous-day report is due now.
+  func reportDelay(at now: Date) -> TimeInterval {
+    guard let summary = savedSummary(for: currentQuery) else { return 0 }
+    var dates = [summary.date]
+    for agent in ["codex", "claude"] where currentQuery.agent == nil || currentQuery.agent == agent
+    {
+      guard let date = cache?.harnesses[agent]?.date else { return 0 }
+      dates.append(date)
+    }
+    let calendar = Calendar.current
+    guard dates.allSatisfy({ $0 <= now && calendar.isDate($0, inSameDayAs: now) }),
+      let oldest = dates.min()
+    else { return 0 }
+    return max(0, Double(refreshMinutes * 60) - now.timeIntervalSince(oldest))
+  }
+
   private func refreshReports() async {
-    await refresh()
     while !Task.isCancelled {
+      let delay = reportDelay(at: .now)
+      if delay > 0 {
+        try? await Task.sleep(for: .seconds(delay))
+        continue
+      }
+      await refresh()
+      // A failed scan must not put the refresh loop into a busy retry.
       try? await Task.sleep(for: .seconds(refreshMinutes * 60))
-      if !Task.isCancelled { await refresh() }
     }
   }
 
@@ -363,20 +402,18 @@ final class UsageStore {
 
   private func publishSummary() {
     let saved = savedSummary(for: currentQuery)
-    summary =
+    var report =
       archive.agents.isEmpty
       ? saved?.report
       : archive.report(period: period, live: saved?.report, resetStart: resetStartDate)
-    // Account allowance is independent of the selected historical date range.
-    summary?.cursorAccount =
-      cache?.summaries.values.sorted { $0.date > $1.date }
-      .compactMap { $0.report.cursorAccount }.first
-    let claudeReports =
-      cache?.summaries.values.sorted { $0.date > $1.date }.map(\.report)
-      .filter { $0.claudeAccount != nil || $0.claudeAccountStatus != nil } ?? []
-    summary?.claudeAccount = latestClaudeAccount(
+    // Publish once after incorporating the most recent account readings.
+    let recent = cache?.summaries.values.sorted { $0.date > $1.date }.map(\.report) ?? []
+    report?.cursorAccount = recent.lazy.compactMap(\.cursorAccount).first
+    let claudeReports = recent.filter { $0.claudeAccount != nil || $0.claudeAccountStatus != nil }
+    report?.claudeAccount = latestClaudeAccount(
       claudeReports.compactMap(\.claudeAccount) + [storedClaudeAccount].compactMap { $0 })
-    summary?.claudeAccountStatus = claudeReports.first?.claudeAccountStatus
+    report?.claudeAccountStatus = claudeReports.first?.claudeAccountStatus
+    summary = report
     updated["summary"] = saved?.date
     errors["summary"] = summaryErrors[currentQuery.cacheKey]
   }
@@ -476,10 +513,11 @@ final class UsageStore {
   }
 
   var chartDomain: ClosedRange<Date>? {
-    var dates = Set(summary?.daily?.map(\.date) ?? [])
-    for name in knownAgents {
-      dates.formUnion(archivedDaily(for: name).map(\.date))
+    guard period == .all else {
+      return activityChartDomain(period: period, knownDates: [], resetStart: resetStartDate)
     }
+    var dates = Set(summary?.daily?.map(\.date) ?? [])
+    for days in archive.agents.values { dates.formUnion(days.keys) }
     return activityChartDomain(
       period: period, knownDates: Array(dates), resetStart: resetStartDate)
   }
@@ -574,8 +612,9 @@ final class UsageStore {
   func samples(for agent: String, range: QuotaChartRange = .rte, now: Date = .now) -> [QuotaSample]
   {
     guard let forecast = forecast(for: agent) else { return [] }
+    let ordered = quotaHistory.latest(agent: agent, source: quotaSourceKey) != nil
     return quotaChartSamples(
-      archivedSamples(for: agent), range: range, forecast: forecast, now: now)
+      archivedSamples(for: agent), range: range, forecast: forecast, now: now, ordered: ordered)
   }
 
   func resets(for agent: String) -> [QuotaReset] {
@@ -583,6 +622,7 @@ final class UsageStore {
   }
 
   var resetStartDate: Date? {
+    guard period == .rtd else { return nil }
     let agent = selection == "summary" ? quotaSource.rawValue : selection
     return resets(for: agent).last?.date ?? forecast(for: agent)?.start
   }
