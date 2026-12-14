@@ -73,7 +73,7 @@ final class UsageStore {
   private let quotaReader: QuotaArchiveReader
   private var configuredQuotaSource: String?
   private var collectedQuotaSource: String?
-  private var quotaCollectionDate: Date?
+  private var lastProbe: [String: Date] = [:]
   private var isCollectingQuotas = false
   private var pendingForcedCollection = false
   var quotaCheckDate = Date.now
@@ -272,27 +272,38 @@ final class UsageStore {
 
     // A normal launchd run can finish a few seconds after the minute mark.
     // Allow 15s for it, leaving another 15s before readings become stale.
-    let retryDue = now.timeIntervalSince(quotaCollectionDate ?? .distantPast) >= 60
-    guard sourceChanged || retryDue else { return }
-    let overdue = agents.contains { agent in
-      guard let reading = quotaHistory.latest(agent: agent, source: quotaSourceKey) else {
-        return true
-      }
-      let age = now.timeIntervalSince(reading.date)
-      return age >= 75 || age < -5 || quotaError(for: agent) != nil
-    }
-    if sourceChanged || !backgroundAvailable || overdue {
+    if sourceChanged {
       await collectQuotasNow()
-    } else {
-      collectedQuotaSource = quotaSourceKey
+      return
     }
+    let providers = backgroundAvailable ? Set(agents) : QuotaCollector.providers
+    let eligible = providers.filter { now.timeIntervalSince(lastProbe[$0] ?? .distantPast) >= 60 }
+    func age(_ agent: String) -> TimeInterval {
+      guard let reading = quotaHistory.latest(agent: agent, source: quotaSourceKey) else {
+        return .infinity
+      }
+      return now.timeIntervalSince(reading.date)
+    }
+    let needsRecovery = eligible.contains {
+      age($0) >= 75 || age($0) < -5 || quotaError(for: $0) != nil
+    }
+    if backgroundAvailable && !needsRecovery {
+      collectedQuotaSource = quotaSourceKey
+      return
+    }
+    // A failing provider must not cause a duplicate request for a fresh one,
+    // or hold back another provider's recovery for a full minute.
+    let due = eligible.filter {
+      !backgroundAvailable || age($0) >= 60 || age($0) < -5 || quotaError(for: $0) != nil
+    }
+    if !due.isEmpty { await collectQuotasNow(agents: due) }
   }
 
   var isCheckingQuotas: Bool { isCollectingQuotas }
 
   /// `force` is a hard refresh. One requested during a running collection runs
   /// right after it rather than being dropped.
-  func collectQuotasNow(force: Bool = false) async {
+  func collectQuotasNow(force: Bool = false, agents: Set<String> = QuotaCollector.providers) async {
     guard !isCollectingQuotas else {
       if force { pendingForcedCollection = true }
       return
@@ -304,10 +315,11 @@ final class UsageStore {
       pendingForcedCollection = false
       configureQuotaCollector()
       collectedQuotaSource = quotaSourceKey
-      quotaCollectionDate = .now
+      let requested = force ? QuotaCollector.providers : agents
+      for agent in requested { lastProbe[agent] = .now }
       do {
         try await QuotaCollector.collect(
-          directory: cacheURL.deletingLastPathComponent(), force: force)
+          directory: cacheURL.deletingLastPathComponent(), force: force, agents: requested)
         errors["quotaCollector"] = nil
       } catch {
         errors["quotaCollector"] =

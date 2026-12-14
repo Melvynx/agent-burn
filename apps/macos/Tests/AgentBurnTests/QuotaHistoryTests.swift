@@ -352,3 +352,26 @@ private func reading(
   await store.refreshQuotasIfNeeded(backgroundAvailable: true, now: now.addingTimeInterval(80))
   #expect(store.quotaError(for: "codex") != nil)
 }
+
+@Test @MainActor func fallbackOnlyProbesOverdueAgents() async throws {
+  let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let suite = "quota-selective-\(UUID().uuidString)"
+  let defaults = try #require(UserDefaults(suiteName: suite))
+  defer {
+    defaults.removePersistentDomain(forName: suite)
+    try? FileManager.default.removeItem(at: directory)
+  }
+  defaults.set("/no-cli", forKey: "cliPath")
+  defaults.set("test", forKey: "codexHomes")
+  var history = QuotaHistory()
+  history.record(reading(), source: "/no-cli|test")
+  try QuotaHistoryFile(directory: directory).save(history)
+  let store = UsageStore(defaults: defaults, storageDirectory: directory)
+  await store.refreshQuotasIfNeeded(backgroundAvailable: true)
+  #expect(store.quotaError(for: "claude") != nil)
+  #expect(store.quotaError(for: "codex") == nil)
+  #expect(store.quotaError(for: "cursor") == nil)
+  await store.collectQuotasNow(force: true)
+  #expect(store.quotaError(for: "codex") != nil)
+  #expect(store.quotaError(for: "cursor") != nil)
+}

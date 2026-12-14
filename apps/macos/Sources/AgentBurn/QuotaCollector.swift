@@ -36,10 +36,15 @@ private struct CollectedHarnessQuota: Codable, Sendable {
 let claudeSessionQuotaAgent = "claude-session"
 
 enum QuotaCollector {
+  static let providers: Set<String> = ["codex", "claude", "cursor"]
+
   /// launchd owns scheduling; this process performs one bounded collection and exits.
   /// `force` is a hard refresh: it waits for a running collection instead of
   /// skipping, and has the CLI bypass shared readings and retry every fallback.
-  static func collect(directory: URL = QuotaCollectorConfig.directory, force: Bool = false)
+  static func collect(
+    directory: URL = QuotaCollectorConfig.directory, force: Bool = false,
+    agents: Set<String> = providers
+  )
     async throws
   {
     let config = try JSONDecoder().decode(
@@ -64,7 +69,7 @@ enum QuotaCollector {
     var collected: [QuotaReading] = []
     var failures: [String: String?] = [:]
     await withTaskGroup(of: (String, [QuotaReading], String?).self) { group in
-      for agent in ["codex", "claude"] {
+      for agent in ["codex", "claude"] where agents.contains(agent) {
         group.addTask {
           do {
             let executable = try CLIClient.executable(customPath: config.customPath)
@@ -90,30 +95,32 @@ enum QuotaCollector {
           }
         }
       }
-      group.addTask {
-        do {
-          let executable = try CLIClient.executable(customPath: config.customPath)
-          let collected = try await CLIClient.read(
-            CollectedQuota.self,
-            executable: executable, arguments: ["summary", "--value"], offline: false,
-            environment: environment, timeout: 45)
-          guard collected.agent == "cursor", collected.observedAt.isFinite,
-            abs(Date(timeIntervalSince1970: collected.observedAt / 1000).timeIntervalSinceNow)
-              <= 90
-          else { throw CLIError.invalidOutput }
-          guard let window = collected.window, window.isValid else {
-            return ("cursor", [], nil)
+      if agents.contains("cursor") {
+        group.addTask {
+          do {
+            let executable = try CLIClient.executable(customPath: config.customPath)
+            let collected = try await CLIClient.read(
+              CollectedQuota.self,
+              executable: executable, arguments: ["summary", "--value"], offline: false,
+              environment: environment, timeout: 45)
+            guard collected.agent == "cursor", collected.observedAt.isFinite,
+              abs(Date(timeIntervalSince1970: collected.observedAt / 1000).timeIntervalSinceNow)
+                <= 90
+            else { throw CLIError.invalidOutput }
+            guard let window = collected.window, window.isValid else {
+              return ("cursor", [], nil)
+            }
+            return (
+              "cursor",
+              [QuotaReading(agent: "cursor", observedAt: collected.observedAt, window: window)],
+              nil
+            )
+          } catch {
+            return (
+              "cursor", [],
+              "Live Cursor credits could not be collected. The last reading is preserved."
+            )
           }
-          return (
-            "cursor",
-            [QuotaReading(agent: "cursor", observedAt: collected.observedAt, window: window)],
-            nil
-          )
-        } catch {
-          return (
-            "cursor", [],
-            "Live Cursor credits could not be collected. The last reading is preserved."
-          )
         }
       }
       for await (agent, readings, error) in group {
