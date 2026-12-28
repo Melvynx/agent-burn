@@ -32,6 +32,9 @@ jobs:
         run: |
           corepack enable
           pnpm install --frozen-lockfile
+      # Nitro prerenders the pages through wrangler and gives it 10 seconds to start: download it first.
+      - name: Download wrangler
+        run: npx --yes wrangler@4 --version
       - name: Build
         run: pnpm --filter @agent-burn/docs build
         env:
