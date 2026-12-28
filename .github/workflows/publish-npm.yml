@@ -25,8 +25,9 @@ permissions:
 
 jobs:
   publish:
-    runs-on: macos-15
-    timeout-minutes: 30
+    # Linux builds the macOS arm64 binary: free macOS runners often never start.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - id: version
@@ -35,10 +36,13 @@ jobs:
         run: |
           name=$(node -p "require('./package.json').name")
           version=$(node -p "require('./package.json').version")
+          native=$(node -p "require('../../packages/agent-burn-darwin-arm64/package.json').version")
+          [ "$version" = "$native" ] || { echo "::error::agent-burn is $version but agent-burn-darwin-arm64 is $native"; exit 1; }
           versions=$(npm view "$name" versions --json)
           new=$(VERSIONS="$versions" node -p "![].concat(JSON.parse(process.env.VERSIONS)).includes('$version')")
           echo "$name $version, new: $new"
           echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - if: steps.version.outputs.new == 'true' || inputs.dry_run
         uses: pnpm/action-setup@v4
       # Trusted publishing needs npm 11.5.1 or later, which comes with Node 24.
@@ -49,6 +53,33 @@ jobs:
           registry-url: https://registry.npmjs.org
       - if: steps.version.outputs.new == 'true' || inputs.dry_run
         run: pnpm install --frozen-lockfile
-      - if: steps.version.outputs.new == 'true'
-        name: Build the macOS arm64 binary, test it, then publish both packages
-        run: node scripts/release-npm.mjs --skip-auth-check ${{ inputs.dry_run && '--dry-run' || '' }}
+      - if: steps.version.outputs.new == 'true' || inputs.dry_run
+        name: Build the macOS arm64 binary
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig" && . "$RUNNER_TEMP/zig/bin/activate"
+          pip install --quiet cargo-zigbuild==0.25.1 ziglang==0.15.2
+          rustup target add aarch64-apple-darwin
+          cargo zigbuild --manifest-path rust/Cargo.toml --release --target aarch64-apple-darwin --bin agent-burn
+          bin=packages/agent-burn-darwin-arm64/bin
+          mkdir -p "$bin"
+          install -m 755 rust/target/aarch64-apple-darwin/release/agent-burn "$bin/agent-burn"
+          file "$bin/agent-burn" | tee /dev/stderr | grep -q "Mach-O 64-bit.*arm64"
+      - if: steps.version.outputs.new == 'true' || inputs.dry_run
+        name: Check and pack both packages
+        run: |
+          for dir in packages/agent-burn-darwin-arm64 apps/agent-burn; do
+            pnpm --dir "$dir" exec publint
+            pnpm --config.ignore-scripts=true --dir "$dir" pack --pack-destination "$RUNNER_TEMP/release"
+          done
+      - if: steps.version.outputs.new == 'true' || inputs.dry_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/release/*.tgz
+      - if: steps.version.outputs.new == 'true' && !inputs.dry_run
+        name: Publish the binary, then the command
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          npm view "agent-burn-darwin-arm64@$VERSION" version | grep -q . || npm publish "$RUNNER_TEMP/release/agent-burn-darwin-arm64-$VERSION.tgz" --access public
+          npm publish "$RUNNER_TEMP/release/agent-burn-$VERSION.tgz" --access public
