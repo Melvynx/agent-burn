@@ -9,3 +9,5 @@ node_modules/
 .source
 
 public/config-schema.json
+.wrangler
+.cloudflare

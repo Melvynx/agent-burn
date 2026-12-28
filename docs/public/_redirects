@@ -1,0 +1,6 @@
+/gh https://github.com/Melvynx/agent-burn 307
+/npm https://www.npmjs.com/package/agent-burn 307
+/guide/custom-paths /docs/claude 308
+/guide/directory-detection /docs/claude 308
+/guide /docs 308
+/guide/* /docs/:splat 308

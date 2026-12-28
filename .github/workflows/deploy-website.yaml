@@ -1,0 +1,44 @@
+name: Deploy website
+
+# The website goes live on Cloudflare Workers when it, or the config schema it serves, changes on main.
+# CLOUDFLARE_API_TOKEN is a repository secret limited to Workers and their domains.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - docs/**
+      - apps/agent-burn/config-schema.json
+      - .github/workflows/deploy-website.yaml
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 22.20.0
+      - name: Install dependencies
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+      - name: Build
+        run: pnpm --filter @agent-burn/docs build
+        env:
+          NITRO_PRESET: cloudflare_module
+      - name: Deploy to Cloudflare
+        working-directory: docs
+        run: node scripts/cloudflare-output.mjs && npx --yes cf@1.4.0 deploy --prebuilt
+        env:
+          CLOUDFLARE_ACCOUNT_ID: 3eb3623a08be565da5444463c39199c4
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
