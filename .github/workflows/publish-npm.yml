@@ -1,0 +1,54 @@
+name: Publish agent-burn to npm
+
+# Raise "version" in apps/agent-burn/package.json and push to main: this puts it on npm.
+# No secret here: npm trusts this exact file (package settings > Trusted Publisher), so renaming it breaks publishing.
+# "Run workflow" with dry_run ticked does everything except the final upload.
+
+on:
+  push:
+    branches: [main]
+    paths: ["apps/agent-burn/package.json"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and test without publishing
+        type: boolean
+        default: true
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        name: Is this version already on npm?
+        working-directory: apps/agent-burn
+        run: |
+          name=$(node -p "require('./package.json').name")
+          version=$(node -p "require('./package.json').version")
+          versions=$(npm view "$name" versions --json)
+          new=$(VERSIONS="$versions" node -p "![].concat(JSON.parse(process.env.VERSIONS)).includes('$version')")
+          echo "$name $version, new: $new"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+      - if: steps.version.outputs.new == 'true' || inputs.dry_run
+        uses: pnpm/action-setup@v4
+      # Trusted publishing needs npm 11.5.1 or later, which comes with Node 24.
+      - if: steps.version.outputs.new == 'true' || inputs.dry_run
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - if: steps.version.outputs.new == 'true' || inputs.dry_run
+        run: pnpm install --frozen-lockfile
+      - if: steps.version.outputs.new == 'true'
+        name: Build the macOS arm64 binary, test it, then publish both packages
+        run: node scripts/release-npm.mjs --skip-auth-check ${{ inputs.dry_run && '--dry-run' || '' }}
